@@ -2,168 +2,83 @@ package mysql_test
 
 import (
 	"context"
+	"net"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
-	"github.com/go-waitfor/waitfor"
-	"github.com/go-waitfor/waitfor-mysql"
-	"github.com/stretchr/testify/assert"
+	"github.com/go-waitfor/waitfor-mysql/v2"
+	"github.com/go-waitfor/waitfor/v2"
 	"github.com/stretchr/testify/require"
 )
 
 func TestUse(t *testing.T) {
-	config := mysql.Use()
-	
-	assert.Equal(t, []string{"mysql"}, config.Scheme)
-	assert.NotNil(t, config.Factory)
-}
-
-func TestNew(t *testing.T) {
-	tests := []struct {
-		name    string
-		url     *url.URL
-		wantErr bool
-		errType error
-	}{
-		{
-			name:    "valid url",
-			url:     &url.URL{Scheme: "mysql", Host: "localhost:3306"},
-			wantErr: false,
-		},
-		{
-			name:    "nil url",
-			url:     nil,
-			wantErr: true,
-			errType: waitfor.ErrInvalidArgument,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resource, err := mysql.New(tt.url)
-			
-			if tt.wantErr {
-				assert.Error(t, err)
-				assert.Nil(t, resource)
-				if tt.errType != nil {
-					assert.ErrorIs(t, err, tt.errType)
-				}
-			} else {
-				assert.NoError(t, err)
-				assert.NotNil(t, resource)
-			}
-		})
-	}
-}
-
-func TestMySQL_Test(t *testing.T) {
-	tests := []struct {
-		name    string
-		url     string
-		wantErr bool
-	}{
-		{
-			name:    "invalid connection string",
-			url:     "mysql://invalid-host:999999/nonexistent",
-			wantErr: true,
-		},
-		{
-			name:    "empty host",
-			url:     "mysql:///db",
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			parsedURL, err := url.Parse(tt.url)
-			require.NoError(t, err)
-			
-			resource, err := mysql.New(parsedURL)
-			require.NoError(t, err)
-			
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			
-			err = resource.Test(ctx)
-			
-			if tt.wantErr {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
-		})
-	}
-}
-
-func TestMySQL_Test_ContextCancellation(t *testing.T) {
-	parsedURL, err := url.Parse("mysql://localhost:3306/test")
+	runner, err := waitfor.New(mysql.Use())
 	require.NoError(t, err)
-	
-	resource, err := mysql.New(parsedURL)
+	require.Equal(t, []string{"mysql"}, runner.Resources().List())
+
+	resource, err := runner.Resources().Resolve("mysql://localhost:3306/test")
 	require.NoError(t, err)
-	
-	// Create a context that's already cancelled
-	ctx, cancel := context.WithCancel(context.Background())
+	require.IsType(t, &mysql.MySQL{}, resource)
+
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	
-	err = resource.Test(ctx)
-	assert.Error(t, err)
+	require.ErrorIs(t, resource.Test(ctx), context.Canceled)
 }
 
-func TestMySQL_Test_URLParsing(t *testing.T) {
-	tests := []struct {
-		name        string
-		url         string
-		expectError bool
-	}{
-		{
-			name:        "valid mysql url with all components",
-			url:         "mysql://user:password@localhost:3306/database",
-			expectError: true, // Will fail connection but URL parsing should work
-		},
-		{
-			name:        "mysql url without port",
-			url:         "mysql://user:password@localhost/database",
-			expectError: true, // Will fail connection but URL parsing should work
-		},
-		{
-			name:        "mysql url without database",
-			url:         "mysql://user:password@localhost:3306",
-			expectError: true, // Will fail connection but URL parsing should work
-		},
-	}
+func TestNewInvalidURL(t *testing.T) {
+	resource, err := mysql.New(nil)
+	require.ErrorIs(t, err, waitfor.ErrInvalidArgument)
+	require.Nil(t, resource)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			parsedURL, err := url.Parse(tt.url)
-			require.NoError(t, err)
-			
-			resource, err := mysql.New(parsedURL)
-			require.NoError(t, err)
-			
-			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-			defer cancel()
-			
-			err = resource.Test(ctx)
-			
-			if tt.expectError {
-				assert.Error(t, err) // Connection should fail since no real DB
-			} else {
-				assert.NoError(t, err)
-			}
-		})
+	for _, location := range []string{
+		"mysql:opaque",
+		"mysql://localhost:999999/db",
+		"mysql://localhost/db?timeout=%zz",
+		"mysql://localhost/db?strict=true",
+		"mysql://user:password@localhost/db?parseTime=private",
+	} {
+		u, err := url.Parse(location)
+		require.NoError(t, err)
+		resource, err := mysql.New(u)
+		require.ErrorIs(t, err, waitfor.ErrInvalidArgument)
+		require.Nil(t, resource)
+		require.NotContains(t, err.Error(), "password")
+		require.NotContains(t, err.Error(), "private")
 	}
 }
 
-func TestIntegrationWithWaitfor(t *testing.T) {
-	w := waitfor.New(mysql.Use())
+func TestConnectionFailure(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := listener.Addr().String()
+	require.NoError(t, listener.Close())
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	runner, err := waitfor.New(mysql.Use())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	// Test with invalid MySQL URL - should fail
-	err := w.Test(ctx, []string{"mysql://invalid-host:999999/nonexistent"})
-	assert.Error(t, err)
+	results, err := runner.Check(ctx, []string{"mysql://user:password@" + addr + "/db?timeout=1s"}, waitfor.WithAttempts(1))
+	require.ErrorIs(t, err, waitfor.ErrWait)
+	require.NotContains(t, err.Error(), "password")
+	require.NotContains(t, err.Error(), "timeout=")
+	require.Len(t, results, 1)
+	require.Equal(t, 1, results[0].Attempts)
+	var opErr *net.OpError
+	require.ErrorAs(t, err, &opErr)
+}
+
+func TestMySQLIntegration(t *testing.T) {
+	location := os.Getenv("WAITFOR_MYSQL_TEST_URL")
+	if location == "" {
+		t.Skip("set WAITFOR_MYSQL_TEST_URL to test with a running MySQL server")
+	}
+
+	runner, err := waitfor.New(mysql.Use())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	require.NoError(t, runner.Test(ctx, []string{location}, waitfor.WithAttempts(3), waitfor.WithInterval(time.Second)))
 }
