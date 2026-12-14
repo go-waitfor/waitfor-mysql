@@ -8,29 +8,59 @@ on:
 
 jobs:
   build:
-    name: Build
+    name: Build (Go ${{ matrix.go }})
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go: ['1.26.0', 'stable']
+    env:
+      GOTOOLCHAIN: local
     steps:
-      - name: Set up Go 1.x
-        uses: actions/setup-go@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          go-version: ^1.23
-        id: go
+          go-version: ${{ matrix.go }}
 
-      - name: Check out code into the Go module directory
-        uses: actions/checkout@v4
-
-      - name: Set up linter
-        run: go install github.com/mgechev/revive@latest
-
-      - name: Get dependencies
-        run: go get -v -t -d ./...
+      - name: Verify module files
+        run: go mod tidy -diff
 
       - name: Lint
-        run: revive -config revive.toml -formatter stylish -exclude ./vendor/... ./...
+        if: matrix.go == 'stable'
+        run: |
+          go install github.com/mgechev/revive@latest
+          "$(go env GOPATH)/bin/revive" -config revive.toml -formatter stylish -exclude ./vendor/... ./...
 
       - name: Vet
         run: go vet ./...
 
       - name: Test
-        run: go test -v ./...
+        run: go test -race -v ./...
+
+  integration:
+    name: MySQL 8.4
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_RANDOM_ROOT_PASSWORD: 'yes'
+          MYSQL_DATABASE: ready_db
+          MYSQL_USER: probe
+          MYSQL_PASSWORD: 'ready@db'
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping --host=127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=24
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Check authenticated MySQL readiness
+        env:
+          WAITFOR_MYSQL_TEST_URL: "mysql://probe:ready%40db@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/ready%5Fdb?timeout=5s&parseTime=true"
+        run: go test -count=1 -v -run '^TestMySQLIntegration$' ./...
